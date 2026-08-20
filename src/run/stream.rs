@@ -3,18 +3,51 @@
 //! Everything that decides anything is elsewhere and takes its times as arguments. This owns the
 //! clock, drives the classifier's burst window, and passes what comes out to the tracker, along
 //! with whatever the player asked for by hand.
+//!
+//! [`follow`] runs for as long as the application does, and the watchers underneath it do not. A
+//! change of settings replaces them and leaves the [`Tracker`] where it is, because the runs
+//! counted so far and the number the next one will take belong to the session rather than to the
+//! directory being watched. Rebuilding the tracker to change a hotkey would restart the count at
+//! one and throw away whatever run was under way.
+//!
+//! That is why the settings arrive as a [`Command`] rather than as an argument: there is nothing to
+//! follow until the window says what to follow, and it may say so again later.
 
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use d2r::classifier::{Classifier, FileFingerprints, GameEvent};
-use d2r::sensing::OsEvent;
-use tokio::sync::broadcast;
-use tokio::sync::mpsc::UnboundedReceiver;
-use tokio::time::{Instant as Deadline, sleep_until};
+use d2r::sensing::{OsEvent, file, process};
+use futures::SinkExt;
+use futures::channel::mpsc::Sender;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::time::{Instant as Deadline, interval, sleep_until};
 
 use super::{Input, Run, State, Tracker};
-use crate::hotkeys::Intent;
+use crate::hotkeys::{self, HotkeyWatcher, Intent};
+use crate::settings::Settings;
+
+/// How often the clock of a run in progress is reported.
+///
+/// A tenth of a second, because that is the smallest thing the window shows.
+const TICK: Duration = Duration::from_millis(100);
+
+/// What the window can ask of the tracking.
+#[derive(Debug, Clone)]
+pub enum Command {
+    /// Watch this directory and bind these keys, dropping whatever was being watched before.
+    Follow(Settings),
+}
+
+/// What the tracking has to say for itself.
+#[derive(Debug, Clone)]
+pub enum Report {
+    /// Where to send [`Command`]s. Sent once, before anything is being watched.
+    Ready(UnboundedSender<Command>),
+
+    /// Something happened.
+    Saw(Update),
+}
 
 /// Something worth telling the rest of the application about.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,6 +57,13 @@ pub enum Update {
 
     /// The player moved somewhere else.
     Moved(State),
+
+    /// How long the run in progress has been going, as of a moment ago.
+    ///
+    /// Sent ten times a second while one is under way, so that a clock on screen can tick without
+    /// working out for itself what a hold does to it. That subtraction is the tracker's, and one
+    /// copy of it is enough.
+    Elapsed(Duration),
 
     /// A run's clock started, or started again.
     ///
@@ -50,55 +90,196 @@ pub enum Update {
     },
 }
 
-/// Follows the game until the sensors stop, reporting anything that changes.
+/// Everything that has to be replaced together when the settings change.
 ///
-/// Sending is best-effort: a subscriber that falls behind misses updates rather than holding the
-/// tracker up, and one that goes away entirely does not stop the tracking.
-pub async fn track(
-    mut events: UnboundedReceiver<OsEvent>,
-    mut intents: UnboundedReceiver<Intent>,
-    directory: &Path,
-    updates: broadcast::Sender<Update>,
-) {
-    let mut fingerprints = FileFingerprints;
-    let mut classifier = Classifier::new();
-    let mut tracker = Tracker::new();
-    let mut listening = true;
+/// The three watchers are held only to keep them alive; dropping this stops them, which is how a
+/// hotkey gives its keys back before the same keys are bound again.
+struct Watching {
+    _processes: process::ProcessWatcher,
+    _files: file::FileWatcher,
+    _hotkeys: HotkeyWatcher,
+    events: UnboundedReceiver<OsEvent>,
+    intents: UnboundedReceiver<Intent>,
+    classifier: Classifier,
+    fingerprints: FileFingerprints,
+    listening: bool,
+}
 
-    classifier.prime(existing_files(directory), &mut fingerprints);
+/// What the loop found to do next.
+enum Next {
+    /// The tracker has something to take.
+    Take(Input),
+
+    /// Watch something else from now on.
+    Follow(Settings),
+
+    /// Nothing, but go round again.
+    Again,
+
+    /// The window has gone.
+    Done,
+}
+
+/// Follows the game until the window closes, reporting anything that changes.
+///
+/// Sending is best-effort: a window that falls behind misses updates rather than holding the
+/// tracker up.
+pub async fn follow(reports: &mut Sender<Report>) {
+    let (orders, mut commands) = unbounded_channel();
+
+    if reports.send(Report::Ready(orders)).await.is_err() {
+        return;
+    }
+
+    let mut tracker = Tracker::new();
+    let mut watching: Option<Watching> = None;
+    let mut ticking = interval(TICK);
 
     loop {
-        let deadline = classifier.deadline();
+        let Some(active) = watching.as_mut() else {
+            // Nothing is being watched yet, or the last thing failed to start. Only the window can
+            // change that.
+            match commands.recv().await {
+                Some(Command::Follow(settings)) => {
+                    watching = bind(&settings);
+                    continue;
+                }
+                None => return,
+            }
+        };
 
-        let input = tokio::select! {
+        let deadline = active.classifier.deadline();
+
+        let next = tokio::select! {
             // Prefer draining events: a write arriving now belongs to the burst being gathered,
             // and judging that burst early would split one action into two.
             biased;
 
-            event = events.recv() => match event {
-                Some(event) => classifier
-                    .observe(&event, Instant::now(), &mut fingerprints)
-                    .map(Input::Game),
-                None => return,
+            event = active.events.recv() => match event {
+                Some(event) => active
+                    .classifier
+                    .observe(&event, Instant::now(), &mut active.fingerprints)
+                    .map_or(Next::Again, |event| Next::Take(Input::Game(event))),
+                None => Next::Done,
             },
 
-            intent = intents.recv(), if listening => match intent {
-                Some(intent) => Some(asked(intent)),
+            intent = active.intents.recv(), if active.listening => match intent {
+                Some(intent) => Next::Take(asked(intent)),
                 None => {
                     tracing::warn!("the hotkeys have stopped, so nothing can be said by hand now");
-                    listening = false;
-                    None
+                    active.listening = false;
+                    Next::Again
                 }
             },
 
-            () = wait_until(deadline), if deadline.is_some() => {
-                classifier.flush(Instant::now()).map(Input::Game)
+            command = commands.recv() => match command {
+                Some(Command::Follow(settings)) => Next::Follow(settings),
+                None => Next::Done,
+            },
+
+            () = wait_until(deadline), if deadline.is_some() => active
+                .classifier
+                .flush(Instant::now())
+                .map_or(Next::Again, |event| Next::Take(Input::Game(event))),
+
+            _ = ticking.tick() => {
+                if let Some(elapsed) = tracker.elapsed(Instant::now())
+                    && report(reports, Update::Elapsed(elapsed)).is_err()
+                {
+                    Next::Done
+                } else {
+                    Next::Again
+                }
             }
         };
 
-        if let Some(input) = input {
-            apply(&mut tracker, input, &updates);
+        match next {
+            Next::Take(input) => {
+                if apply(&mut tracker, input, reports).is_err() {
+                    return;
+                }
+            }
+
+            // The old watchers go before the new ones arrive, so that a key being bound to what it
+            // was already bound to is not refused by its own previous registration.
+            Next::Follow(settings) => {
+                drop(watching.take());
+                watching = bind(&settings);
+            }
+
+            Next::Again => {}
+            Next::Done => return,
         }
+    }
+}
+
+/// Starts watching what the settings describe, or says why nothing is being watched.
+fn bind(settings: &Settings) -> Option<Watching> {
+    let (raw, events) = unbounded_channel();
+    let (presses, intents) = unbounded_channel();
+
+    let processes = match process::watch(raw.clone(), process::DEFAULT_POLL_INTERVAL) {
+        Ok(watcher) => watcher,
+        Err(error) => {
+            tracing::error!(%error, "cannot watch for the game, so nothing will be tracked");
+            return None;
+        }
+    };
+
+    let files = match file::watch(raw.clone(), &settings.saves) {
+        Ok(watcher) => watcher,
+        Err(error) => {
+            tracing::error!(
+                %error,
+                directory = %settings.saves.display(),
+                "cannot watch the saves, so nothing will be tracked"
+            );
+            return None;
+        }
+    };
+
+    let hotkeys = match hotkeys::watch(presses, settings.hotkeys) {
+        Ok(watcher) => watcher,
+        Err(error) => {
+            tracing::error!(%error, "cannot bind the hotkeys, so nothing can be said by hand");
+            return None;
+        }
+    };
+
+    let mut fingerprints = FileFingerprints;
+    let mut classifier = Classifier::new();
+
+    classifier.prime(existing_files(&settings.saves), &mut fingerprints);
+    tracing::debug!(directory = %settings.saves.display(), "following the game");
+
+    Some(Watching {
+        _processes: processes,
+        _files: files,
+        _hotkeys: hotkeys,
+        events,
+        intents,
+        classifier,
+        fingerprints,
+        listening: true,
+    })
+}
+
+/// There is no window left to report to, so there is nothing left to do.
+struct Gone;
+
+/// Passes one update to the window.
+///
+/// A window that is not keeping up misses the update rather than holding the tracker up, which is
+/// the right way round: the clock ticks ten times a second and none of those ticks is worth waiting
+/// on.
+fn report(reports: &mut Sender<Report>, update: Update) -> std::result::Result<(), Gone> {
+    match reports.try_send(Report::Saw(update)) {
+        Ok(()) => Ok(()),
+        Err(error) if error.is_full() => {
+            tracing::warn!("the window is not keeping up, so it missed an update");
+            Ok(())
+        }
+        Err(_) => Err(Gone),
     }
 }
 
@@ -112,7 +293,11 @@ fn asked(intent: Intent) -> Input {
 }
 
 /// Hands one input to the tracker and reports whatever it changed.
-fn apply(tracker: &mut Tracker, input: Input, updates: &broadcast::Sender<Update>) {
+fn apply(
+    tracker: &mut Tracker,
+    input: Input,
+    reports: &mut Sender<Report>,
+) -> std::result::Result<(), Gone> {
     // Taken before the tracker sees it: a save arriving as a run ends belongs to the run that is
     // ending, not the one about to start.
     let in_run = tracker.state().in_run();
@@ -133,7 +318,7 @@ fn apply(tracker: &mut Tracker, input: Input, updates: &broadcast::Sender<Update
     let moved = tracker.observe(&input, Instant::now());
 
     if let Some(saved) = saved {
-        let _ = updates.send(saved);
+        report(reports, saved)?;
     }
 
     // Reported in the order they happen: one run ends, the player is somewhere else, and the clock
@@ -141,21 +326,26 @@ fn apply(tracker: &mut Tracker, input: Input, updates: &broadcast::Sender<Update
     if tracker.runs().len() > runs_before
         && let Some(run) = tracker.runs().last()
     {
-        let _ = updates.send(Update::Finished(run.clone()));
+        report(reports, Update::Finished(run.clone()))?;
     }
 
     if let Some(state) = moved {
-        let _ = updates.send(Update::Moved(state));
+        report(reports, Update::Moved(state))?;
     }
 
     if tracker.started() != clock_before
         && let Some(index) = tracker.state().index()
     {
-        let _ = updates.send(Update::Started {
-            index,
-            character: tracker.character().map(str::to_owned),
-        });
+        report(
+            reports,
+            Update::Started {
+                index,
+                character: tracker.character().map(str::to_owned),
+            },
+        )?;
     }
+
+    Ok(())
 }
 
 /// Sleeps until an instant that is known to be there.
