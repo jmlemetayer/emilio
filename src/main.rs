@@ -67,5 +67,5 @@ fn open() -> Result<()> {
         });
     }
 
-    ui::run(settings)
+    ui::run(settings, configured)
 }

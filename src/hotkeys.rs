@@ -53,23 +53,32 @@ pub struct Bindings {
     pub pause: HotKey,
 }
 
-/// Reads one binding out of the settings file, saying what can be typed if it will not parse.
+/// Reads one binding from what somebody typed, saying what they could type instead if it will not
+/// parse.
 ///
 /// The parsing is global-hotkey's, but not the complaint: its own is addressed to somebody who has
 /// found a missing key rather than to somebody who has mistyped one, and it asks them to report it
 /// to a project this application does not use.
+///
+/// The settings file and the settings screen both go through here, so a binding refused in one
+/// place is refused in the same words in the other.
+pub fn read(text: &str) -> std::result::Result<HotKey, String> {
+    text.parse().map_err(|_| {
+        format!(
+            "{text} is not a key combination: write any of alt, ctrl, shift and super first, \
+             then one key, as in alt+Q or ctrl+shift+F1"
+        )
+    })
+}
+
+/// Reads one binding out of the settings file.
 fn binding<'de, D>(deserializer: D) -> std::result::Result<HotKey, D::Error>
 where
     D: Deserializer<'de>,
 {
     let text = String::deserialize(deserializer)?;
 
-    text.parse().map_err(|_| {
-        serde::de::Error::custom(format!(
-            "{text} is not a key combination: write any of alt, ctrl, shift and super first, \
-             then one key, as in alt+Q or ctrl+shift+F1"
-        ))
-    })
+    read(&text).map_err(serde::de::Error::custom)
 }
 
 impl Default for Bindings {

@@ -9,17 +9,22 @@
 //! out, holds subtracted, and is only ever displayed.
 //!
 //! The tracking runs beside the window rather than inside it, and is spoken to rather than rebuilt:
-//! it hands over a [`Command`] channel when it starts, and the window tells it what to follow. The
-//! window therefore holds no watcher and no tracker of its own.
+//! it hands over a [`Command`] channel when it starts, and Apply sends the new settings down that.
+//! The window therefore holds no watcher and no tracker, and a change of settings costs neither the
+//! runs already counted nor the one under way.
 
+use std::path::PathBuf;
 use std::sync::LazyLock;
 use std::time::Duration;
 
-use iced::widget::{button, column, container, image, row, rule, scrollable, space, text};
+use iced::widget::{
+    button, column, container, image, row, rule, scrollable, space, text, text_input,
+};
 use iced::{Center, Color, Element, Fill, Subscription, Task, border};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::errors::Result;
+use crate::hotkeys::{self, Bindings, Intent};
 use crate::run::stream::{Command, Report};
 use crate::run::{Run, State, Update, stream};
 use crate::settings::Settings;
@@ -55,12 +60,86 @@ pub enum Screen {
 
     /// Every run counted this session.
     Runs,
+
+    /// What the player can change.
+    Settings,
+}
+
+/// The settings as they are being typed, before anything has agreed they make sense.
+///
+/// Text rather than [`Settings`], because half of a key combination is not a binding and a
+/// directory being typed is not yet a directory. Nothing here reaches the rest of the application
+/// until [`Draft::settle`] accepts it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Draft {
+    /// Where the saves are said to be.
+    saves: String,
+
+    /// What was typed for each binding, in the order the screen shows them.
+    bindings: [(Intent, String); 3],
+}
+
+impl Draft {
+    /// The settings as they currently stand, ready to be edited.
+    fn of(settings: &Settings) -> Self {
+        Self {
+            saves: settings.saves.display().to_string(),
+            bindings: [
+                (Intent::Start, settings.hotkeys.start.to_string()),
+                (Intent::Stop, settings.hotkeys.stop.to_string()),
+                (Intent::Pause, settings.hotkeys.pause.to_string()),
+            ],
+        }
+    }
+
+    /// What was typed for one binding.
+    fn typed(&self, which: Intent) -> &str {
+        self.bindings
+            .iter()
+            .find(|(intent, _)| *intent == which)
+            .map_or("", |(_, text)| text.as_str())
+    }
+
+    /// Replaces what was typed for one binding.
+    fn retype(&mut self, which: Intent, text: String) {
+        if let Some(slot) = self
+            .bindings
+            .iter_mut()
+            .find(|(intent, _)| *intent == which)
+        {
+            slot.1 = text;
+        }
+    }
+
+    /// Turns what was typed into settings, or says what is wrong with the typing.
+    ///
+    /// Whether the directory is really there is somebody else's question: this only reads what was
+    /// written, and reading it does not require the disk to agree.
+    fn settle(&self) -> std::result::Result<Settings, String> {
+        Ok(Settings {
+            saves: PathBuf::from(self.saves.trim()),
+            hotkeys: Bindings {
+                start: hotkeys::read(self.typed(Intent::Start).trim())?,
+                stop: hotkeys::read(self.typed(Intent::Stop).trim())?,
+                pause: hotkeys::read(self.typed(Intent::Pause).trim())?,
+            },
+        })
+    }
 }
 
 /// Everything the window knows.
 pub struct Emilio {
     /// Where the saves are and which keys do what.
     settings: Settings,
+
+    /// The file the settings came from, and where Apply puts them back.
+    configured: PathBuf,
+
+    /// The settings as they are being typed on the settings screen.
+    draft: Draft,
+
+    /// Why the last Apply was refused, if it was.
+    trouble: Option<String>,
 
     /// Which screen is showing.
     screen: Screen,
@@ -86,23 +165,45 @@ pub enum Message {
 
     /// The tracking said something.
     Sensed(Report),
+
+    /// The save directory is being typed.
+    SavesTyped(String),
+
+    /// The player asked to go looking for the save directory instead of typing it.
+    Browse,
+
+    /// They picked one, or closed the dialog without picking.
+    Browsed(Option<PathBuf>),
+
+    /// One of the bindings is being typed.
+    BindingTyped(Intent, String),
+
+    /// The player asked for what they typed to take effect.
+    Apply,
 }
 
 /// Opens the window and does not return until it closes.
-pub fn run(settings: Settings) -> Result<()> {
-    iced::application(move || Emilio::new(settings.clone()), update, view)
-        .subscription(subscription)
-        .title("Emilio")
-        .run()?;
+pub fn run(settings: Settings, configured: PathBuf) -> Result<()> {
+    iced::application(
+        move || Emilio::new(settings.clone(), configured.clone()),
+        update,
+        view,
+    )
+    .subscription(subscription)
+    .title("Emilio")
+    .run()?;
 
     Ok(())
 }
 
 impl Emilio {
     /// A window that has not heard anything yet.
-    fn new(settings: Settings) -> Self {
+    fn new(settings: Settings, configured: PathBuf) -> Self {
         Self {
+            draft: Draft::of(&settings),
             settings,
+            configured,
+            trouble: None,
             screen: Screen::Dashboard,
             state: State::default(),
             elapsed: Duration::ZERO,
@@ -122,6 +223,8 @@ fn update(emilio: &mut Emilio, message: Message) -> Task<Message> {
     match message {
         Message::Show(screen) => emilio.screen = screen,
 
+        // The tracking has nothing to watch until it is told what, and this is the only chance to
+        // tell it: nothing else knows where to send a command.
         Message::Sensed(Report::Ready(orders)) => {
             let _ = orders.send(Command::Follow(emilio.settings.clone()));
             emilio.orders = Some(orders);
@@ -143,6 +246,44 @@ fn update(emilio: &mut Emilio, message: Message) -> Task<Message> {
 
         // Nothing shows saves yet. They are what item tracking will be built on.
         Message::Sensed(Report::Saw(Update::Saved { .. })) => {}
+
+        Message::SavesTyped(saves) => emilio.draft.saves = saves,
+
+        // Asked for rather than waited on, so that the clock in the bar keeps running while the
+        // dialog is open.
+        Message::Browse => {
+            return Task::perform(browse(emilio.draft.saves.trim().into()), Message::Browsed);
+        }
+
+        Message::Browsed(Some(directory)) => {
+            emilio.draft.saves = directory.display().to_string();
+        }
+
+        // Closing the dialog without choosing is an answer: leave the field alone.
+        Message::Browsed(None) => {}
+        Message::BindingTyped(which, text) => emilio.draft.retype(which, text),
+
+        Message::Apply => match emilio.draft.settle() {
+            // Said here rather than left to the watch, which fails where only a log can see it.
+            Ok(settings) if !settings.saves.is_dir() => {
+                emilio.trouble = Some(format!("{} is not a directory", settings.saves.display()));
+            }
+
+            Ok(settings) => match settings.write(&emilio.configured) {
+                Ok(()) => {
+                    // The tracking swaps its watchers for these and keeps everything else,
+                    // including the runs counted so far and the number the next one will take.
+                    if let Some(orders) = &emilio.orders {
+                        let _ = orders.send(Command::Follow(settings.clone()));
+                    }
+
+                    emilio.settings = settings;
+                    emilio.trouble = None;
+                }
+                Err(error) => emilio.trouble = Some(error.to_string()),
+            },
+            Err(why) => emilio.trouble = Some(why),
+        },
     }
 
     Task::none()
@@ -150,10 +291,24 @@ fn update(emilio: &mut Emilio, message: Message) -> Task<Message> {
 
 /// Follows the game, for the whole life of the window.
 ///
-/// Keyed on nothing, so iced never rebuilds it. What it follows is said in a [`Command`], which
-/// leaves the tracker and its count of runs where they are.
+/// Keyed on nothing, so iced never rebuilds it. Everything that has to change when the settings
+/// change is changed by sending it a [`Command`], which leaves the tracker and its count of runs
+/// where they are.
 fn subscription(_emilio: &Emilio) -> Subscription<Message> {
     Subscription::run(sensing).map(Message::Sensed)
+}
+
+/// Asks the operating system for a directory, opening wherever the field already points.
+///
+/// A path that is not there is no use as a starting point, and rfd falls back to somewhere sensible
+/// rather than opening on nothing.
+async fn browse(from: PathBuf) -> Option<PathBuf> {
+    rfd::AsyncFileDialog::new()
+        .set_title("Where Diablo II: Resurrected keeps its saves")
+        .set_directory(from)
+        .pick_folder()
+        .await
+        .map(|picked| picked.path().to_owned())
 }
 
 /// The tracking, wrapped in the stream iced wants.
@@ -180,6 +335,7 @@ fn view(emilio: &Emilio) -> Element<'_, Message> {
     let screen = match emilio.screen {
         Screen::Dashboard => dashboard(emilio),
         Screen::Runs => runs(emilio),
+        Screen::Settings => settings(emilio),
     };
 
     column![
@@ -239,6 +395,8 @@ fn navigation(emilio: &Emilio) -> Element<'_, Message> {
     column![
         entry("Dashboard", Screen::Dashboard),
         entry("Runs", Screen::Runs),
+        space::vertical(),
+        entry("Settings", Screen::Settings),
     ]
     .spacing(8)
     .padding(16)
@@ -346,6 +504,73 @@ fn runs(emilio: &Emilio) -> Element<'_, Message> {
     .into()
 }
 
+/// What the player can change, and a button that changes it.
+fn settings(emilio: &Emilio) -> Element<'_, Message> {
+    let field =
+        |label: &'static str, note: &'static str, value: &str, on_type: fn(String) -> Message| {
+            column![
+                text(label).size(12),
+                row![
+                    text_input("", value).on_input(on_type).width(420),
+                    button(text("Browse")).on_press(Message::Browse),
+                ]
+                .spacing(8)
+                .align_y(Center),
+                text(note).size(11),
+            ]
+            .spacing(4)
+        };
+
+    let binding = |label: &'static str, which: Intent| {
+        column![
+            text(label).size(12),
+            text_input("", emilio.draft.typed(which))
+                .on_input(move |text| Message::BindingTyped(which, text))
+                .width(220),
+        ]
+        .spacing(4)
+    };
+
+    // Nothing to apply until something has been typed, and a button that does nothing is worse
+    // than one that says so by being unavailable.
+    let pending = emilio.draft != Draft::of(&emilio.settings);
+
+    let mut screen = column![
+        text("Settings").size(22),
+        text("Nothing here takes effect until Apply is pressed.").size(13),
+        field(
+            "SAVE DIRECTORY",
+            "Where the game keeps its saves. Detected on a first start.",
+            &emilio.draft.saves,
+            Message::SavesTyped,
+        ),
+        column![
+            text("HOTKEYS").size(12),
+            row![
+                binding("Start or restart a run", Intent::Start),
+                binding("Stop counting", Intent::Stop),
+                binding("Hold the clock", Intent::Pause),
+            ]
+            .spacing(16),
+            text("Modifiers first, then one key: alt+Q, ctrl+shift+F1.").size(11),
+        ]
+        .spacing(8),
+    ]
+    .spacing(20)
+    .padding(24)
+    .width(Fill)
+    .height(Fill);
+
+    if let Some(trouble) = &emilio.trouble {
+        screen = screen.push(text(trouble.clone()).size(13));
+    }
+
+    screen = screen.push(space::vertical());
+    screen = screen.push(button(text("Apply")).on_press_maybe(pending.then_some(Message::Apply)));
+
+    screen.into()
+}
+
 /// A run in progress, read as a stopwatch: minutes, seconds and tenths.
 ///
 /// The minutes keep counting past sixty rather than rolling into an hours field, because a run that
@@ -397,5 +622,63 @@ mod tests {
     fn the_chrono_truncates_rather_than_rounds() {
         assert_eq!(chrono(Duration::from_millis(1_999)), "00:01:9");
         assert_eq!(chrono(Duration::from_millis(59_999)), "00:59:9");
+    }
+
+    /// Settings the screen was opened on, without asking the machine anything.
+    fn settled() -> Settings {
+        Settings {
+            saves: PathBuf::from(r"C:\saves"),
+            hotkeys: Bindings::default(),
+        }
+    }
+
+    /// What the screen starts from has to be what is already in force, or opening it and pressing
+    /// Apply would change something.
+    #[test]
+    fn a_draft_starts_as_the_settings_it_was_taken_from() {
+        let settings = settled();
+
+        assert_eq!(Draft::of(&settings).settle(), Ok(settings));
+    }
+
+    /// The player retypes one binding and the other two are left alone.
+    #[test]
+    fn retyping_one_binding_leaves_the_others() {
+        let mut draft = Draft::of(&settled());
+
+        draft.retype(Intent::Stop, "ctrl+shift+F9".to_owned());
+
+        let settled = draft.settle().expect("should settle");
+
+        assert_eq!(settled.hotkeys.start, Bindings::default().start);
+        assert_eq!(settled.hotkeys.pause, Bindings::default().pause);
+        assert_eq!(
+            settled.hotkeys.stop,
+            hotkeys::read("ctrl+shift+F9").expect("should read")
+        );
+    }
+
+    /// A key nobody can press must not become a binding, and the complaint has to name what was
+    /// typed rather than the field it was typed into.
+    #[test]
+    fn a_draft_with_an_impossible_binding_will_not_settle() {
+        let mut draft = Draft::of(&settled());
+
+        draft.retype(Intent::Start, "contro+alt+KeyQ".to_owned());
+
+        let refused = draft.settle().expect_err("should refuse");
+
+        assert!(refused.contains("contro+alt+KeyQ"), "{refused}");
+    }
+
+    /// Typing leaves spaces behind, and a path or a binding with one on the end is the same one.
+    #[test]
+    fn a_draft_ignores_the_spaces_around_what_was_typed() {
+        let mut draft = Draft::of(&settled());
+
+        draft.saves = format!("  {}  ", draft.saves);
+        draft.retype(Intent::Pause, "  control+Space  ".to_owned());
+
+        assert_eq!(draft.settle(), Ok(settled()));
     }
 }
