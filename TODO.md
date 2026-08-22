@@ -9,7 +9,8 @@ a section means nothing.
 
 ## Tracking & runs
 
-- [ ] Persisted run history, so runs survive an app restart
+- [ ] Persisted run history, so runs survive an app restart — the Runs table stamps a run with the
+      day and the hour but no year, which is only safe while every row is from the current session
 - [ ] Retroactive run tagging (tag runs after the fact; per-tag stats recompute)
 - [ ] Per-tag run stats & loot summary (count, total/average time, loot buckets)
 - [ ] XP efficiency per run (XP/s, level-relative, compared against a personal baseline)

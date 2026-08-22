@@ -15,8 +15,9 @@
 
 use std::path::PathBuf;
 use std::sync::LazyLock;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
+use chrono::{DateTime, Local};
 use iced::keyboard::{self, key};
 use iced::widget::{
     button, column, container, image, row, rule, scrollable, space, text, text_input,
@@ -464,7 +465,7 @@ fn view(emilio: &Emilio) -> Element<'_, Message> {
         space::horizontal(),
         status(emilio),
         space::horizontal(),
-        text(format!("v{}", env!("CARGO_PKG_VERSION"))).size(12),
+        text(env!("CARGO_PKG_VERSION")).size(12),
     ]
     .align_y(Center)
     .padding(14)
@@ -593,6 +594,7 @@ fn runs(emilio: &Emilio) -> Element<'_, Message> {
     let heading = row![
         text("RUN").size(12).width(60),
         text("CHARACTER").size(12).width(Fill),
+        text("ENDED").size(12).width(140),
         text("TOOK").size(12).width(100),
     ]
     .spacing(8);
@@ -607,6 +609,7 @@ fn runs(emilio: &Emilio) -> Element<'_, Message> {
                 text(run.character.as_deref().unwrap_or("nobody").to_owned())
                     .size(13)
                     .width(Fill),
+                text(when(run.ended)).size(13).width(140),
                 text(spoken(run.duration)).size(13).width(100),
             ]
             .spacing(8),
@@ -723,6 +726,21 @@ fn settings(emilio: &Emilio) -> Element<'_, Message> {
     screen.into()
 }
 
+/// When a run ended, in the player's own time zone.
+///
+/// The day is named as well as the hour, because a session that runs past midnight otherwise looks
+/// like one that started in the small hours. The month comes with it since a bare day number says
+/// little on the first of anything.
+///
+/// No year, because there cannot be two: the runs are held in memory and go when the window does,
+/// so every row was counted this session. **Whoever makes them survive a restart has to put the
+/// year back**, or a run from last August will read exactly like one from this morning.
+fn when(ended: SystemTime) -> String {
+    DateTime::<Local>::from(ended)
+        .format("%d %b %H:%M")
+        .to_string()
+}
+
 /// A run in progress, read as a stopwatch: minutes, seconds and tenths.
 ///
 /// The minutes keep counting past sixty rather than rolling into an hours field, because a run that
@@ -774,6 +792,18 @@ mod tests {
     fn the_chrono_truncates_rather_than_rounds() {
         assert_eq!(chrono(Duration::from_millis(1_999)), "00:01:9");
         assert_eq!(chrono(Duration::from_millis(59_999)), "00:59:9");
+    }
+
+    /// A day, a month and a clock. The values depend on the time zone of whoever is reading, so
+    /// the shape is all there is to check, and a broken format string is what it would catch.
+    #[test]
+    fn a_run_is_stamped_with_the_day_and_the_hour() {
+        let stamped = when(SystemTime::UNIX_EPOCH + Duration::from_secs(1_772_000_000));
+        let parts: Vec<&str> = stamped.split(' ').collect();
+
+        assert_eq!(parts.len(), 3, "{stamped}");
+        assert_eq!(parts[0].len(), 2, "{stamped}");
+        assert_eq!(parts[2].len(), 5, "{stamped}");
     }
 
     /// Settings the screen was opened on, without asking the machine anything.

@@ -16,9 +16,11 @@
 //! Where the game cannot say something, the player can: the hotkeys claim a first run, correct one
 //! that went wrong, and stop tracking without closing the game.
 //!
-//! No clock is owned here. Times arrive as arguments, so a whole session plays out in a test.
+//! No clock decides anything here. Every time a rule depends on arrives as an argument, so a whole
+//! session plays out in a test. The one reading taken directly is the calendar time stamped on a
+//! finished run, which is written down for the player to read and never looked at again.
 
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use d2r::classifier::GameEvent;
 
@@ -117,8 +119,13 @@ pub struct Run {
     /// How long it took, not counting time spent paused.
     pub duration: Duration,
 
-    /// When it ended.
-    pub ended: Instant,
+    /// The moment it ended, by the calendar rather than by the stopwatch.
+    ///
+    /// A [`SystemTime`] rather than an [`Instant`] because this one is shown to somebody: an
+    /// instant counts forward from nothing in particular and cannot say what day it is. The
+    /// duration above is the other way round, and stays an [`Instant`] subtraction, because a
+    /// clock the player changes must not change how long a run took.
+    pub ended: SystemTime,
 }
 
 /// Follows the game and counts the runs.
@@ -390,7 +397,7 @@ impl Tracker {
             index,
             character: self.character.clone(),
             duration,
-            ended: at,
+            ended: SystemTime::now(),
         });
 
         self.next_index += 1;
