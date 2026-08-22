@@ -17,6 +17,7 @@ use std::path::PathBuf;
 use std::sync::LazyLock;
 use std::time::Duration;
 
+use iced::keyboard::{self, key};
 use iced::widget::{
     button, column, container, image, row, rule, scrollable, space, text, text_input,
 };
@@ -28,6 +29,18 @@ use crate::hotkeys::{self, Bindings, Intent};
 use crate::run::stream::{Command, Report};
 use crate::run::{Run, State, Update, stream};
 use crate::settings::Settings;
+
+/// The keys that are only ever half of a combination.
+const MODIFIERS: [key::Code; 8] = [
+    key::Code::ControlLeft,
+    key::Code::ControlRight,
+    key::Code::ShiftLeft,
+    key::Code::ShiftRight,
+    key::Code::AltLeft,
+    key::Code::AltRight,
+    key::Code::SuperLeft,
+    key::Code::SuperRight,
+];
 
 /// How wide the status dot is.
 const DOT: f32 = 10.0;
@@ -141,6 +154,9 @@ pub struct Emilio {
     /// Why the last Apply was refused, if it was.
     trouble: Option<String>,
 
+    /// Which binding is waiting to hear the key it should be, if any.
+    listening: Option<Intent>,
+
     /// Which screen is showing.
     screen: Screen,
 
@@ -168,6 +184,12 @@ pub enum Message {
 
     /// The save directory is being typed.
     SavesTyped(String),
+
+    /// The player asked to set a binding by pressing it rather than by spelling it.
+    Listen(Intent),
+
+    /// Something happened at the keyboard while a binding was listening for it.
+    Keyed(keyboard::Event),
 
     /// The player asked to go looking for the save directory instead of typing it.
     Browse,
@@ -204,6 +226,7 @@ impl Emilio {
             settings,
             configured,
             trouble: None,
+            listening: None,
             screen: Screen::Dashboard,
             state: State::default(),
             elapsed: Duration::ZERO,
@@ -215,6 +238,77 @@ impl Emilio {
     /// Who is playing, if anything has said.
     fn character(&self) -> Option<&str> {
         self.state.character()
+    }
+
+    /// Tells the tracking something, when it has said where to tell it.
+    fn order(&self, command: Command) {
+        if let Some(orders) = &self.orders {
+            let _ = orders.send(command);
+        }
+    }
+
+    /// Stops waiting for a key and gives the bindings in force back to the tracking.
+    ///
+    /// The bindings in force rather than the drafted ones: nothing typed on this screen is real
+    /// until Apply, and that includes the key just pressed.
+    fn stop_listening(&mut self) {
+        self.listening = None;
+        self.order(Command::Bind(self.settings.hotkeys));
+    }
+}
+
+/// What came of listening for a key.
+enum Heard {
+    /// A modifier, which is half of a combination rather than one.
+    Modifier,
+
+    /// A binding, written the way the settings file writes them.
+    Binding(String),
+
+    /// A key that cannot be bound, and why.
+    Impossible(String),
+
+    /// Escape, which means leave the binding alone.
+    Cancelled,
+}
+
+/// Reads a key press as a binding.
+///
+/// The names line up: what iced calls a physical key and what a hotkey is parsed from are both the
+/// W3C names, so `KeyQ` is `KeyQ` in both and the text goes to the same reader the settings file
+/// uses. Anything that reader refuses is refused here, in the same words.
+fn pressed(physical: key::Physical, modifiers: keyboard::Modifiers) -> Heard {
+    let key::Physical::Code(code) = physical else {
+        return Heard::Impossible("that key has no name this can write down".to_owned());
+    };
+
+    if code == key::Code::Escape {
+        return Heard::Cancelled;
+    }
+
+    if MODIFIERS.contains(&code) {
+        return Heard::Modifier;
+    }
+
+    let mut written = String::new();
+
+    for (held, name) in [
+        (modifiers.control(), "ctrl"),
+        (modifiers.alt(), "alt"),
+        (modifiers.shift(), "shift"),
+        (modifiers.logo(), "super"),
+    ] {
+        if held {
+            written.push_str(name);
+            written.push('+');
+        }
+    }
+
+    written.push_str(&format!("{code:?}"));
+
+    match hotkeys::read(&written) {
+        Ok(_) => Heard::Binding(written),
+        Err(why) => Heard::Impossible(why),
     }
 }
 
@@ -248,6 +342,42 @@ fn update(emilio: &mut Emilio, message: Message) -> Task<Message> {
         Message::Sensed(Report::Saw(Update::Saved { .. })) => {}
 
         Message::SavesTyped(saves) => emilio.draft.saves = saves,
+
+        // The keys have to be given back before they can be heard: Windows sends a registered key
+        // to whoever registered it, so Emilio's own bindings are deaf to themselves.
+        Message::Listen(which) => {
+            emilio.listening = Some(which);
+            emilio.trouble = None;
+            emilio.order(Command::Release);
+        }
+
+        Message::Keyed(keyboard::Event::KeyPressed {
+            physical_key,
+            modifiers,
+            ..
+        }) => {
+            if let Some(which) = emilio.listening {
+                match pressed(physical_key, modifiers) {
+                    // A modifier on its own is somebody still reaching for the key.
+                    Heard::Modifier => {}
+
+                    Heard::Cancelled => emilio.stop_listening(),
+
+                    Heard::Binding(text) => {
+                        emilio.draft.retype(which, text);
+                        emilio.stop_listening();
+                    }
+
+                    Heard::Impossible(why) => {
+                        emilio.trouble = Some(why);
+                        emilio.stop_listening();
+                    }
+                }
+            }
+        }
+
+        // Releases and modifier changes say nothing about which key was wanted.
+        Message::Keyed(_) => {}
 
         // Asked for rather than waited on, so that the clock in the bar keeps running while the
         // dialog is open.
@@ -294,8 +424,16 @@ fn update(emilio: &mut Emilio, message: Message) -> Task<Message> {
 /// Keyed on nothing, so iced never rebuilds it. Everything that has to change when the settings
 /// change is changed by sending it a [`Command`], which leaves the tracker and its count of runs
 /// where they are.
-fn subscription(_emilio: &Emilio) -> Subscription<Message> {
-    Subscription::run(sensing).map(Message::Sensed)
+fn subscription(emilio: &Emilio) -> Subscription<Message> {
+    let tracking = Subscription::run(sensing).map(Message::Sensed);
+
+    // Only while a binding is waiting to hear one, so that keys pressed at any other time belong
+    // to whatever the player is really doing.
+    if emilio.listening.is_none() {
+        return tracking;
+    }
+
+    Subscription::batch([tracking, keyboard::listen().map(Message::Keyed)])
 }
 
 /// Asks the operating system for a directory, opening wherever the field already points.
@@ -522,11 +660,25 @@ fn settings(emilio: &Emilio) -> Element<'_, Message> {
         };
 
     let binding = |label: &'static str, which: Intent| {
+        let waiting = emilio.listening == Some(which);
+
+        // No handler while waiting, which leaves the field unable to take the keypress that is
+        // meant for the binding rather than for the text.
+        let mut typed = text_input("", emilio.draft.typed(which)).width(150);
+
+        if !waiting {
+            typed = typed.on_input(move |text| Message::BindingTyped(which, text));
+        }
+
         column![
             text(label).size(12),
-            text_input("", emilio.draft.typed(which))
-                .on_input(move |text| Message::BindingTyped(which, text))
-                .width(220),
+            row![
+                typed,
+                button(text(if waiting { "Press a key" } else { "Set" }))
+                    .on_press_maybe((!waiting).then_some(Message::Listen(which))),
+            ]
+            .spacing(8)
+            .align_y(Center),
         ]
         .spacing(4)
     };
@@ -669,6 +821,63 @@ mod tests {
         let refused = draft.settle().expect_err("should refuse");
 
         assert!(refused.contains("contro+alt+KeyQ"), "{refused}");
+    }
+
+    /// What a key press is written down as, which has to be what the settings file would have
+    /// been written with. iced and global-hotkey both use the W3C names, and this is what would
+    /// notice if either stopped.
+    #[test]
+    fn a_press_is_written_the_way_a_binding_is_written() {
+        let heard = pressed(
+            key::Physical::Code(key::Code::KeyQ),
+            keyboard::Modifiers::ALT,
+        );
+
+        assert!(matches!(heard, Heard::Binding(text) if text == "alt+KeyQ"));
+    }
+
+    /// Modifiers are written in the order the reader expects them, however they were held.
+    #[test]
+    fn several_modifiers_are_written_in_one_order() {
+        let heard = pressed(
+            key::Physical::Code(key::Code::F9),
+            keyboard::Modifiers::SHIFT | keyboard::Modifiers::CTRL,
+        );
+
+        assert!(matches!(heard, Heard::Binding(text) if text == "ctrl+shift+F9"));
+    }
+
+    /// Holding a modifier is somebody reaching for a key, not the key they reached for.
+    #[test]
+    fn a_modifier_on_its_own_is_not_a_binding() {
+        let heard = pressed(
+            key::Physical::Code(key::Code::ControlLeft),
+            keyboard::Modifiers::CTRL,
+        );
+
+        assert!(matches!(heard, Heard::Modifier));
+    }
+
+    /// Escape is the way out of listening, so it can never become a binding.
+    #[test]
+    fn escape_leaves_the_binding_alone() {
+        let heard = pressed(
+            key::Physical::Code(key::Code::Escape),
+            keyboard::Modifiers::empty(),
+        );
+
+        assert!(matches!(heard, Heard::Cancelled));
+    }
+
+    /// A key with no name cannot be written into the settings file, so it cannot be bound.
+    #[test]
+    fn a_nameless_key_is_refused() {
+        let heard = pressed(
+            key::Physical::Unidentified(key::NativeCode::Windows(0)),
+            keyboard::Modifiers::empty(),
+        );
+
+        assert!(matches!(heard, Heard::Impossible(_)));
     }
 
     /// Typing leaves spaces behind, and a path or a binding with one on the end is the same one.

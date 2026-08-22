@@ -24,7 +24,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::time::{Instant as Deadline, interval, sleep_until};
 
 use super::{Input, Run, State, Tracker};
-use crate::hotkeys::{self, HotkeyWatcher, Intent};
+use crate::hotkeys::{self, Bindings, HotkeyWatcher, Intent};
 use crate::settings::Settings;
 
 /// How often the clock of a run in progress is reported.
@@ -37,6 +37,16 @@ const TICK: Duration = Duration::from_millis(100);
 pub enum Command {
     /// Watch this directory and bind these keys, dropping whatever was being watched before.
     Follow(Settings),
+
+    /// Give the keys back for a moment, and go on watching the saves.
+    ///
+    /// A registered key never reaches the window: Windows delivers it to whoever registered it
+    /// instead. So a player being asked to press the key they want cannot be heard pressing one
+    /// Emilio already holds, which includes the one they are replacing.
+    Release,
+
+    /// Take these keys, having given the last ones back.
+    Bind(Bindings),
 }
 
 /// What the tracking has to say for itself.
@@ -97,12 +107,41 @@ pub enum Update {
 struct Watching {
     _processes: process::ProcessWatcher,
     _files: file::FileWatcher,
-    _hotkeys: HotkeyWatcher,
+    hotkeys: Option<HotkeyWatcher>,
     events: UnboundedReceiver<OsEvent>,
     intents: UnboundedReceiver<Intent>,
     classifier: Classifier,
     fingerprints: FileFingerprints,
     listening: bool,
+}
+
+impl Watching {
+    /// Gives the keys back, and stops listening for what they would have said.
+    ///
+    /// Listening is turned off first so that the channel closing behind the watcher is read as
+    /// what it is, rather than as the hotkeys having failed.
+    fn release(&mut self) {
+        self.listening = false;
+        self.hotkeys = None;
+    }
+
+    /// Takes a set of keys, having first given back whatever was held before.
+    fn bind(&mut self, bindings: Bindings) {
+        self.release();
+
+        let (presses, intents) = unbounded_channel();
+
+        match hotkeys::watch(presses, bindings) {
+            Ok(watcher) => {
+                self.hotkeys = Some(watcher);
+                self.intents = intents;
+                self.listening = true;
+            }
+            Err(error) => {
+                tracing::error!(%error, "cannot bind the hotkeys, so nothing can be said by hand");
+            }
+        }
+    }
 }
 
 /// What the loop found to do next.
@@ -112,6 +151,9 @@ enum Next {
 
     /// Watch something else from now on.
     Follow(Settings),
+
+    /// Give the keys back, or take a new set.
+    Rekey(Option<Bindings>),
 
     /// Nothing, but go round again.
     Again,
@@ -144,6 +186,9 @@ pub async fn follow(reports: &mut Sender<Report>) {
                     watching = bind(&settings);
                     continue;
                 }
+
+                // There are no keys to give back or take while nothing is being watched.
+                Some(Command::Release | Command::Bind(_)) => continue,
                 None => return,
             }
         };
@@ -174,6 +219,8 @@ pub async fn follow(reports: &mut Sender<Report>) {
 
             command = commands.recv() => match command {
                 Some(Command::Follow(settings)) => Next::Follow(settings),
+                Some(Command::Release) => Next::Rekey(None),
+                Some(Command::Bind(bindings)) => Next::Rekey(Some(bindings)),
                 None => Next::Done,
             },
 
@@ -205,6 +252,15 @@ pub async fn follow(reports: &mut Sender<Report>) {
             Next::Follow(settings) => {
                 drop(watching.take());
                 watching = bind(&settings);
+            }
+
+            Next::Rekey(bindings) => {
+                if let Some(active) = watching.as_mut() {
+                    match bindings {
+                        Some(bindings) => active.bind(bindings),
+                        None => active.release(),
+                    }
+                }
             }
 
             Next::Again => {}
@@ -255,7 +311,7 @@ fn bind(settings: &Settings) -> Option<Watching> {
     Some(Watching {
         _processes: processes,
         _files: files,
-        _hotkeys: hotkeys,
+        hotkeys: Some(hotkeys),
         events,
         intents,
         classifier,
