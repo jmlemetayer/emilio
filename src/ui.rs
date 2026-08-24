@@ -20,7 +20,7 @@ use std::time::{Duration, SystemTime};
 use chrono::{DateTime, Local};
 use iced::keyboard::{self, key};
 use iced::widget::{
-    button, column, container, image, row, rule, scrollable, space, text, text_input,
+    button, column, container, row, rule, scrollable, space, svg, text, text_input,
 };
 use iced::{Center, Color, Element, Fill, Subscription, Task, border};
 use tokio::sync::mpsc::UnboundedSender;
@@ -51,16 +51,13 @@ const LOGO: f32 = 86.0;
 
 /// The logo, shipped inside the binary so that an installed Emilio cannot lose it.
 ///
-/// Deliberately close to the size it is drawn at, and never more than twice it. Images are
-/// sampled from a texture atlas that has no mipmaps, so one screen pixel is averaged from four
-/// texels however many it really covers: shrink by four and most of the picture is skipped rather
-/// than averaged, which arrives as glitter along every edge. A bigger copy of the same logo looks
-/// worse, not safer.
+/// Drawn from the shapes rather than from pixels, so [`LOGO`] can be any size on any display
+/// without a second copy of the picture existing to suit it.
 ///
-/// Decoded once. Building the handle inside the view would mint a new one every frame, and the
-/// frames now arrive ten times a second while a run is under way.
-static BADGE: LazyLock<image::Handle> = LazyLock::new(|| {
-    image::Handle::from_bytes(include_bytes!("../assets/images/emilio_128.png").as_slice())
+/// Built once. The handle is cheap to clone and hashes its own contents, but the contents are
+/// thirteen kilobytes and the view runs ten times a second while a run is under way.
+static BADGE: LazyLock<svg::Handle> = LazyLock::new(|| {
+    svg::Handle::from_memory(include_bytes!("../assets/images/emilio.svg").as_slice())
 });
 
 /// How many updates a subscriber may fall behind before it starts missing them.
@@ -460,7 +457,7 @@ fn sensing() -> impl futures::Stream<Item = Report> {
 /// The whole window: a bar that never changes, and a screen that does.
 fn view(emilio: &Emilio) -> Element<'_, Message> {
     let bar = row![
-        image(BADGE.clone()).width(LOGO).height(LOGO),
+        svg(BADGE.clone()).width(LOGO).height(LOGO),
         column![text("EMILIO").size(20), text("D2R Best Buddy").size(12)],
         space::horizontal(),
         status(emilio),

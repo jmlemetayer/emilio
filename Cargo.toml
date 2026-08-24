@@ -12,7 +12,7 @@ d2r = { version = "0.1.0", path = "d2r" }
 directories = "6.0.0"
 futures = "0.3.34"
 global-hotkey = { version = "0.8.0", features = ["serde"] }
-iced = { version = "0.14.0", features = ["image", "tokio"] }
+iced = { version = "0.14.0", features = ["svg", "tokio"] }
 rfd = "0.17.2"
 serde = { version = "1.0.229", features = ["derive"] }
 thiserror = "2.0.20"
