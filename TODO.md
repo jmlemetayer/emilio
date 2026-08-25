@@ -50,3 +50,7 @@ a section means nothing.
 
 - [ ] Automatic updates — spot a new release and install it, instead of downloading the installer
       by hand
+- [ ] Translate the interface — every label, not only the dates. `timeago` already carries French
+      and the other eighteen it knows; chrono can name a month in the reader's language behind its
+      `unstable-locales` feature; `sys-locale` says which language to ask for. Dates were left in
+      English on purpose, because a French date under an English heading reads worse than either
