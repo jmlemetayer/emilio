@@ -13,6 +13,7 @@
 //! The window therefore holds no watcher and no tracker, and a change of settings costs neither the
 //! runs already counted nor the one under way.
 
+use std::io::Cursor;
 use std::path::PathBuf;
 use std::sync::LazyLock;
 use std::time::{Duration, SystemTime};
@@ -22,6 +23,7 @@ use iced::keyboard::{self, key};
 use iced::widget::{
     button, column, container, row, rule, scrollable, space, svg, text, text_input,
 };
+use iced::window::{self, icon};
 use iced::{Center, Color, Element, Fill, Subscription, Task, border};
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -59,6 +61,12 @@ const LOGO: f32 = 86.0;
 static BADGE: LazyLock<svg::Handle> = LazyLock::new(|| {
     svg::Handle::from_memory(include_bytes!("../assets/images/emilio.svg").as_slice())
 });
+
+/// The same logo again, as the pixels Windows wants for a window's icon.
+const BADGE_BYTES: &[u8] = include_bytes!("../assets/images/emilio.ico");
+
+/// The largest icon worth handing to a title bar.
+const BADGE_SIZE: u32 = 64;
 
 /// How many updates a subscriber may fall behind before it starts missing them.
 const UPDATE_BACKLOG: usize = 64;
@@ -210,10 +218,43 @@ pub fn run(settings: Settings, configured: PathBuf) -> Result<()> {
         view,
     )
     .subscription(subscription)
+    .window(window::Settings {
+        icon: badge(),
+        ..window::Settings::default()
+    })
     .title("Emilio")
     .run()?;
 
     Ok(())
+}
+
+/// The icon Windows puts in the title bar and on the taskbar button.
+///
+/// The same file the executable carries, read again here because a window is given its icon
+/// rather than inheriting the one belonging to the program behind it.
+///
+/// A missing or unreadable icon is not worth refusing to start over, so it is a warning and the
+/// window opens with whatever Windows uses for an application that did not say.
+fn badge() -> Option<icon::Icon> {
+    let icons = match ico::IconDir::read(Cursor::new(BADGE_BYTES)) {
+        Ok(icons) => icons,
+        Err(error) => {
+            tracing::warn!(%error, "the icon could not be read, so the window will go without one");
+            return None;
+        }
+    };
+
+    // The largest that is not the 256, which is meant for a page of thumbnails rather than for a
+    // title bar, and which Windows would only shrink again.
+    let entry = icons
+        .entries()
+        .iter()
+        .filter(|entry| entry.width() <= BADGE_SIZE)
+        .max_by_key(|entry| entry.width())?;
+
+    let image = entry.decode().ok()?;
+
+    icon::from_rgba(image.rgba_data().to_vec(), image.width(), image.height()).ok()
 }
 
 impl Emilio {
