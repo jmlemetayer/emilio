@@ -16,12 +16,14 @@
 use std::io::Cursor;
 use std::path::PathBuf;
 use std::sync::LazyLock;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
-use chrono::{DateTime, Local};
+use chrono::{DateTime, Datelike, Local};
+#[cfg(test)]
+use chrono::{Duration as ChronoDuration, TimeZone};
 use iced::keyboard::{self, key};
 use iced::widget::{
-    button, column, container, row, rule, scrollable, space, svg, text, text_input,
+    button, column, container, row, rule, scrollable, space, svg, text, text_input, tooltip,
 };
 use iced::window::{self, icon};
 use iced::{Center, Color, Element, Fill, Subscription, Task, border};
@@ -67,6 +69,9 @@ const BADGE_BYTES: &[u8] = include_bytes!("../assets/images/emilio.ico");
 
 /// The largest icon worth handing to a title bar.
 const BADGE_SIZE: u32 = 64;
+
+/// How long ago still counts as a distance rather than as a time of day.
+const RECENT: Duration = Duration::from_secs(60 * 60);
 
 /// How many updates a subscriber may fall behind before it starts missing them.
 const UPDATE_BACKLOG: usize = 64;
@@ -639,15 +644,25 @@ fn runs(emilio: &Emilio) -> Element<'_, Message> {
 
     let mut table = column![heading, rule::horizontal(1)].spacing(10);
 
+    let now = Local::now();
+
     // Newest first: the run that just ended is the one being looked for.
     for run in emilio.runs.iter().rev() {
+        let ended = DateTime::<Local>::from(run.ended);
+
         table = table.push(
             row![
                 text(run.index).size(13).width(60),
                 text(run.character.as_deref().unwrap_or("nobody").to_owned())
                     .size(13)
                     .width(Fill),
-                text(when(run.ended)).size(13).width(140),
+                tooltip(
+                    text(when(ended, now)).size(13).width(140),
+                    container(text(exactly(ended)).size(12))
+                        .padding(6)
+                        .style(container::rounded_box),
+                    tooltip::Position::Top,
+                ),
                 text(spoken(run.duration)).size(13).width(100),
             ]
             .spacing(8),
@@ -764,19 +779,33 @@ fn settings(emilio: &Emilio) -> Element<'_, Message> {
     screen.into()
 }
 
-/// When a run ended, in the player's own time zone.
+/// When a run ended, said as briefly as the distance from now allows.
 ///
-/// The day is named as well as the hour, because a session that runs past midnight otherwise looks
-/// like one that started in the small hours. The month comes with it since a bare day number says
-/// little on the first of anything.
-///
-/// No year, because there cannot be two: the runs are held in memory and go when the window does,
-/// so every row was counted this session. **Whoever makes them survive a restart has to put the
-/// year back**, or a run from last August will read exactly like one from this morning.
-fn when(ended: SystemTime) -> String {
-    DateTime::<Local>::from(ended)
-        .format("%d %b %H:%M")
-        .to_string()
+/// Inside the hour it is a distance rather than a time, because somebody looking down a list of
+/// this session's runs wants to know how long ago, not what the clock said. Further back it says
+/// only what tells one run from another: the time today, the date this year, the whole thing
+/// before that. Whatever is left out is a hover away, in [`exactly`].
+fn when(ended: DateTime<Local>, now: DateTime<Local>) -> String {
+    if let Ok(since) = (now - ended).to_std()
+        && since < RECENT
+    {
+        return timeago::Formatter::new().convert(since);
+    }
+
+    if ended.date_naive() == now.date_naive() {
+        return ended.format("%H:%M").to_string();
+    }
+
+    if ended.year() == now.year() {
+        return ended.format("%d %b %H:%M").to_string();
+    }
+
+    ended.format("%d %b %Y %H:%M").to_string()
+}
+
+/// The whole of a moment, for the hover, where nothing is left out and nothing is relative.
+fn exactly(ended: DateTime<Local>) -> String {
+    ended.format("%A %d %B %Y, %H:%M:%S").to_string()
 }
 
 /// A run in progress, read as a stopwatch: minutes, seconds and tenths.
@@ -832,16 +861,69 @@ mod tests {
         assert_eq!(chrono(Duration::from_millis(59_999)), "00:59:9");
     }
 
-    /// A day, a month and a clock. The values depend on the time zone of whoever is reading, so
-    /// the shape is all there is to check, and a broken format string is what it would catch.
-    #[test]
-    fn a_run_is_stamped_with_the_day_and_the_hour() {
-        let stamped = when(SystemTime::UNIX_EPOCH + Duration::from_secs(1_772_000_000));
-        let parts: Vec<&str> = stamped.split(' ').collect();
+    /// A moment to read the ladder against, fixed so the answers do not move with the calendar.
+    fn afternoon() -> DateTime<Local> {
+        Local
+            .with_ymd_and_hms(2026, 8, 25, 14, 30, 0)
+            .single()
+            .expect("an unambiguous local time")
+    }
 
-        assert_eq!(parts.len(), 3, "{stamped}");
-        assert_eq!(parts[0].len(), 2, "{stamped}");
-        assert_eq!(parts[2].len(), 5, "{stamped}");
+    /// Inside the hour, how long ago is the useful answer, not what the clock said.
+    #[test]
+    fn a_run_from_this_hour_is_a_distance() {
+        let now = afternoon();
+
+        assert_eq!(when(now - ChronoDuration::minutes(2), now), "2 minutes ago");
+        assert_eq!(
+            when(now - ChronoDuration::minutes(59), now),
+            "59 minutes ago"
+        );
+    }
+
+    /// Past the hour, the clock is enough while the day is still the same one.
+    #[test]
+    fn a_run_from_earlier_today_is_a_time() {
+        let now = afternoon();
+
+        assert_eq!(when(now - ChronoDuration::hours(2), now), "12:30");
+    }
+
+    /// A different day needs the date, and a different year needs the year with it.
+    #[test]
+    fn an_older_run_says_as_much_as_it_has_to() {
+        let now = afternoon();
+
+        assert_eq!(when(now - ChronoDuration::days(3), now), "22 Aug 14:30");
+        assert_eq!(
+            when(now - ChronoDuration::days(400), now),
+            "21 Jul 2025 14:30"
+        );
+    }
+
+    /// Midnight is a different day, however few minutes ago it was, but it is still inside the
+    /// hour and so still a distance.
+    #[test]
+    fn crossing_midnight_is_still_a_distance_while_it_is_recent() {
+        let midnight = Local
+            .with_ymd_and_hms(2026, 8, 25, 0, 10, 0)
+            .single()
+            .expect("an unambiguous local time");
+
+        assert_eq!(
+            when(midnight - ChronoDuration::minutes(20), midnight),
+            "20 minutes ago"
+        );
+    }
+
+    /// The hover leaves nothing out, since it is what somebody checks when the short form is not
+    /// enough.
+    #[test]
+    fn the_whole_moment_names_the_day_the_date_and_the_seconds() {
+        let said = exactly(afternoon());
+
+        assert!(said.starts_with("Tuesday 25 August 2026"), "{said}");
+        assert!(said.ends_with("14:30:00"), "{said}");
     }
 
     /// Settings the screen was opened on, without asking the machine anything.
