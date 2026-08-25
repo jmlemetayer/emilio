@@ -73,6 +73,12 @@ const BADGE_SIZE: u32 = 64;
 /// How long ago still counts as a distance rather than as a time of day.
 const RECENT: Duration = Duration::from_secs(60 * 60);
 
+/// How often the Runs table is drawn again so that its ages keep up.
+///
+/// A second, because the youngest ages are counted in seconds and a row that says one thing while
+/// the clock says another is worse than one that is a second behind.
+const AGEING: Duration = Duration::from_secs(1);
+
 /// How many updates a subscriber may fall behind before it starts missing them.
 const UPDATE_BACKLOG: usize = 64;
 
@@ -213,6 +219,9 @@ pub enum Message {
 
     /// The player asked for what they typed to take effect.
     Apply,
+
+    /// Time has passed, which is enough to change what the Runs table should say.
+    Aged,
 }
 
 /// Opens the window and does not return until it closes.
@@ -385,6 +394,10 @@ fn update(emilio: &mut Emilio, message: Message) -> Task<Message> {
         // Nothing shows saves yet. They are what item tracking will be built on.
         Message::Sensed(Report::Saw(Update::Saved { .. })) => {}
 
+        // Nothing to change. Arriving at all is the point: the view is drawn again, and the ages
+        // in the Runs table are worked out afresh against a clock that has moved on.
+        Message::Aged => {}
+
         Message::SavesTyped(saves) => emilio.draft.saves = saves,
 
         // The keys have to be given back before they can be heard: Windows sends a registered key
@@ -469,15 +482,21 @@ fn update(emilio: &mut Emilio, message: Message) -> Task<Message> {
 /// change is changed by sending it a [`Command`], which leaves the tracker and its count of runs
 /// where they are.
 fn subscription(emilio: &Emilio) -> Subscription<Message> {
-    let tracking = Subscription::run(sensing).map(Message::Sensed);
+    let mut listening_to = vec![Subscription::run(sensing).map(Message::Sensed)];
 
     // Only while a binding is waiting to hear one, so that keys pressed at any other time belong
     // to whatever the player is really doing.
-    if emilio.listening.is_none() {
-        return tracking;
+    if emilio.listening.is_some() {
+        listening_to.push(keyboard::listen().map(Message::Keyed));
     }
 
-    Subscription::batch([tracking, keyboard::listen().map(Message::Keyed)])
+    // The Runs table says how long ago, and how long ago goes stale on its own. Nothing else here
+    // does: a clock that is running reports itself, and everything else waits to be told.
+    if emilio.screen == Screen::Runs {
+        listening_to.push(iced::time::every(AGEING).map(|_| Message::Aged));
+    }
+
+    Subscription::batch(listening_to)
 }
 
 /// Asks the operating system for a directory, opening wherever the field already points.
