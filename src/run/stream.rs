@@ -21,16 +21,11 @@ use d2r::sensing::{OsEvent, file, process};
 use futures::SinkExt;
 use futures::channel::mpsc::Sender;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
-use tokio::time::{Instant as Deadline, interval, sleep_until};
+use tokio::time::{Instant as Deadline, sleep_until};
 
 use super::{Input, Run, State, Tracker};
 use crate::hotkeys::{self, Bindings, HotkeyWatcher, Intent};
 use crate::settings::Settings;
-
-/// How often the clock of a run in progress is reported.
-///
-/// A tenth of a second, because that is the smallest thing the window shows.
-const TICK: Duration = Duration::from_millis(100);
 
 /// What the window can ask of the tracking.
 #[derive(Debug, Clone)]
@@ -68,24 +63,33 @@ pub enum Update {
     /// The player moved somewhere else.
     Moved(State),
 
-    /// How long the run in progress has been going, as of a moment ago.
-    ///
-    /// Sent ten times a second while one is under way, so that a clock on screen can tick without
-    /// working out for itself what a hold does to it. That subtraction is the tracker's, and one
-    /// copy of it is enough.
-    Elapsed(Duration),
-
-    /// A run's clock started, or started again.
+    /// A run's clock started, or started again, counting from this instant.
     ///
     /// Not the same as entering a game. A run is timed from the end of the previous one, so this
     /// arrives while the player is still in the menu deciding what to do next.
+    ///
+    /// The instant is the whole of what a clock on screen needs: it counts forward on its own from
+    /// there, rather than being told the count ten times a second.
     Started {
         /// Which run of the session it is.
         index: u32,
 
         /// Who it is for, when anything has said.
         character: Option<String>,
+
+        /// The instant to count from.
+        since: Instant,
     },
+
+    /// The run's clock resumed after a hold, counting from this instant as if it had started here.
+    ///
+    /// Not a new run: the index and character are unchanged. Whatever had already elapsed before
+    /// the hold is folded into where this instant sits, so counting forward from it picks up
+    /// exactly where the hold began.
+    Resumed(Instant),
+
+    /// The run's clock is held, frozen at how long it had gone before the hold.
+    Held(Duration),
 
     /// The game saved during a run.
     ///
@@ -175,7 +179,6 @@ pub async fn follow(reports: &mut Sender<Report>) {
 
     let mut tracker = Tracker::new();
     let mut watching: Option<Watching> = None;
-    let mut ticking = interval(TICK);
 
     loop {
         let Some(active) = watching.as_mut() else {
@@ -228,16 +231,6 @@ pub async fn follow(reports: &mut Sender<Report>) {
                 .classifier
                 .flush(Instant::now())
                 .map_or(Next::Again, |event| Next::Take(Input::Game(event))),
-
-            _ = ticking.tick() => {
-                if let Some(elapsed) = tracker.elapsed(Instant::now())
-                    && report(reports, Update::Elapsed(elapsed)).is_err()
-                {
-                    Next::Done
-                } else {
-                    Next::Again
-                }
-            }
         };
 
         match next {
@@ -354,6 +347,8 @@ fn apply(
     input: Input,
     reports: &mut Sender<Report>,
 ) -> std::result::Result<(), Gone> {
+    let at = Instant::now();
+
     // Taken before the tracker sees it: a save arriving as a run ends belongs to the run that is
     // ending, not the one about to start.
     let in_run = tracker.state().in_run();
@@ -371,7 +366,7 @@ fn apply(
     let runs_before = tracker.runs().len();
     let clock_before = tracker.started();
 
-    let moved = tracker.observe(&input, Instant::now());
+    let moved = tracker.observe(&input, at);
 
     if let Some(saved) = saved {
         report(reports, saved)?;
@@ -397,8 +392,21 @@ fn apply(
             Update::Started {
                 index,
                 character: tracker.character().map(str::to_owned),
+                since: at,
             },
         )?;
+    }
+
+    // A hold does not move the clock's origin, so it is the one transition Started cannot see: the
+    // window is told directly, once, rather than being left to work it out ten times a second.
+    if matches!(input, Input::PauseRequested)
+        && let Some(elapsed) = tracker.elapsed(at)
+    {
+        match tracker.state() {
+            State::Paused { .. } => report(reports, Update::Held(elapsed))?,
+            State::Running { .. } => report(reports, Update::Resumed(at - elapsed))?,
+            State::NoProcess | State::Stopped => {}
+        }
     }
 
     Ok(())

@@ -21,10 +21,10 @@
 pub mod compat;
 
 pub mod errors;
+pub mod gui;
 pub mod hotkeys;
 pub mod run;
 pub mod settings;
-pub mod ui;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -67,5 +67,5 @@ fn open() -> Result<()> {
         });
     }
 
-    ui::run(settings, configured)
+    gui::run(settings, configured)
 }
