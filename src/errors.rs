@@ -53,6 +53,10 @@ pub enum Error {
     /// The thread owning the hotkeys stopped before saying whether it was ready.
     #[error("the hotkey thread stopped before it was ready")]
     HotkeysStopped,
+
+    /// The window would not open, or stopped badly.
+    #[error(transparent)]
+    Window(#[from] iced::Error),
 }
 
 /// A [`Result`](std::result::Result) carrying this application's [`Error`].

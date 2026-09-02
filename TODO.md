@@ -9,7 +9,8 @@ a section means nothing.
 
 ## Tracking & runs
 
-- [ ] Persisted run history, so runs survive an app restart
+- [ ] Persisted run history, so runs survive an app restart — the Runs table stamps a run with the
+      day and the hour but no year, which is only safe while every row is from the current session
 - [ ] Retroactive run tagging (tag runs after the fact; per-tag stats recompute)
 - [ ] Per-tag run stats & loot summary (count, total/average time, loot buckets)
 - [ ] XP efficiency per run (XP/s, level-relative, compared against a personal baseline)
@@ -49,3 +50,7 @@ a section means nothing.
 
 - [ ] Automatic updates — spot a new release and install it, instead of downloading the installer
       by hand
+- [ ] Translate the interface — every label, not only the dates. `timeago` already carries French
+      and the other eighteen it knows; chrono can name a month in the reader's language behind its
+      `unstable-locales` feature; `sys-locale` says which language to ask for. Dates were left in
+      English on purpose, because a French date under an English heading reads worse than either

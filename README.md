@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/images/emilio.png" alt="Emilio" width="150">
+  <img src="assets/images/emilio.svg" alt="Emilio" width="150">
 </p>
 
 <h1 align="center">Emilio</h1>
