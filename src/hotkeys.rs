@@ -10,18 +10,14 @@
 //! for them live together on one thread of their own. Presses leave that thread on a channel,
 //! the same way any other sensor's output does.
 
-use std::ptr;
 use std::sync::mpsc::{Sender, channel};
 use std::thread;
 
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use tokio::sync::mpsc::UnboundedSender;
-use windows_sys::Win32::System::Threading::GetCurrentThreadId;
-use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetMessageW, MSG, PostThreadMessageW, WM_QUIT,
-};
 
+use crate::compat;
 use crate::errors::{Error, Result};
 
 /// What the player asked for.
@@ -87,9 +83,9 @@ pub struct HotkeyWatcher {
 
 impl Drop for HotkeyWatcher {
     fn drop(&mut self) {
-        // Nothing else wakes a thread parked in GetMessageW, and until it wakes it holds the
-        // registrations, so the next binding of the same keys would be refused.
-        unsafe { PostThreadMessageW(self.thread, WM_QUIT, 0, 0) };
+        // Nothing else wakes a thread that is waiting for a message. Until it wakes, it still
+        // holds the registrations, so binding the same keys again would be refused.
+        compat::post_quit(self.thread);
     }
 }
 
@@ -128,7 +124,7 @@ fn run(sender: &UnboundedSender<Intent>, bindings: Bindings, ready: &Sender<Resu
         }
     }
 
-    if ready.send(Ok(unsafe { GetCurrentThreadId() })).is_err() {
+    if ready.send(Ok(compat::current_thread())).is_err() {
         return;
     }
 
@@ -140,15 +136,12 @@ fn pump(sender: &UnboundedSender<Intent>, bindings: Bindings) {
     // This does not use set_event_handler. That is a OnceCell, so restarting with new bindings
     // would keep feeding events to the first sender it ever captured.
     let presses = GlobalHotKeyEvent::receiver();
-    let mut message: MSG = unsafe { std::mem::zeroed() };
 
     // This channel is shared by the whole process and outlives any one registration. So
     // anything already in it was pressed before these bindings even existed.
     while presses.try_recv().is_ok() {}
 
-    while unsafe { GetMessageW(&mut message, ptr::null_mut(), 0, 0) } > 0 {
-        unsafe { DispatchMessageW(&message) };
-
+    while compat::dispatch_next_message() {
         while let Ok(press) = presses.try_recv() {
             if press.state != HotKeyState::Pressed {
                 continue;
