@@ -3,6 +3,8 @@
 //! Every one of these reaches a player, not a developer. So each one says what to do about it,
 //! wherever there is something to do: which file, which setting, which key.
 
+use std::path::PathBuf;
+
 use thiserror::Error;
 
 /// Anything that can stop Emilio following the game.
@@ -15,6 +17,34 @@ pub enum Error {
     /// Anything d2r could not do, such as starting a sensor.
     #[error(transparent)]
     D2r(#[from] d2r::Error),
+
+    /// The settings file is not the settings it claims to be.
+    #[error("{path}: {source}")]
+    Unreadable {
+        /// Which file failed to parse.
+        path: PathBuf,
+
+        /// What the parser made of it.
+        source: toml::de::Error,
+    },
+
+    /// The settings could not be turned back into a file.
+    #[error(transparent)]
+    Unwritable(#[from] toml::ser::Error),
+
+    /// This user has no directory to keep a config file in.
+    #[error("no configuration directory for this user")]
+    Homeless,
+
+    /// The save directory named in the settings is not there.
+    #[error("no save directory at {saves}\n       set `saves` in {settings}")]
+    NoSaves {
+        /// Where the saves were expected.
+        saves: PathBuf,
+
+        /// The file that says so, and where to correct it.
+        settings: PathBuf,
+    },
 
     /// The operating system refused the hidden window the hotkeys hang from.
     #[error(transparent)]
